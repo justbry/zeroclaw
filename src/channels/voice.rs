@@ -51,15 +51,20 @@ impl VoiceChannel {
 
     /// Record one utterance from the microphone: open stream, collect VAD-gated frames,
     /// write to a temp WAV, then transcribe via ve.py.
+    ///
+    /// Records at the device's native sample rate to avoid unsupported-config errors
+    /// (macOS typically runs at 44100 or 48000 Hz, not 16 kHz). VAD runs on a
+    /// point-decimated 16 kHz view of each frame; the WAV is written at the native
+    /// rate because faster-whisper resamples internally.
     async fn record_and_transcribe(&self) -> anyhow::Result<String> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         use std::sync::Mutex;
 
-        const SAMPLE_RATE: u32 = 16_000;
+        const VAD_RATE: u32 = 16_000;
         const FRAME_MS: usize = 20; // webrtc-vad requires 10/20/30 ms frames
-        const FRAME_SAMPLES: usize = (SAMPLE_RATE as usize * FRAME_MS) / 1000; // 320
+        // webrtc-vad needs exactly this many 16 kHz samples per frame
+        const VAD_FRAME_SAMPLES: usize = (VAD_RATE as usize * FRAME_MS) / 1000; // 320
 
-        // Minimum 1 frame of silence. Kept as u64 to match frame counter type.
         let silence_frames: u64 = (self.vad_silence_ms / FRAME_MS as u64).max(1);
 
         let host = cpal::default_host();
@@ -67,9 +72,19 @@ impl VoiceChannel {
             .default_input_device()
             .context("No default input device")?;
 
-        let config = cpal::StreamConfig {
-            channels: 1,
-            sample_rate: cpal::SampleRate(SAMPLE_RATE),
+        // Use the device's preferred config (avoids unsupported-stream errors on macOS).
+        let native = device
+            .default_input_config()
+            .context("Could not query default input config")?;
+        let native_rate = native.sample_rate().0;
+        let native_ch = native.channels() as usize;
+
+        // Native samples (all channels) that make up one 20 ms frame.
+        let native_frame_total = (native_rate as usize * FRAME_MS) / 1000 * native_ch;
+
+        let stream_config = cpal::StreamConfig {
+            channels: native.channels(),
+            sample_rate: native.sample_rate(),
             buffer_size: cpal::BufferSize::Default,
         };
 
@@ -86,7 +101,7 @@ impl VoiceChannel {
             let buf_c = Arc::clone(&buf);
 
             let stream = device.build_input_stream(
-                &config,
+                &stream_config,
                 move |data: &[f32], _| {
                     let samples: Vec<i16> = data
                         .iter()
@@ -103,6 +118,7 @@ impl VoiceChannel {
             )?;
             stream.play()?;
 
+            // speech stores native-rate multi-channel samples (written verbatim to WAV).
             let mut speech: Vec<i16> = Vec::new();
             let mut silence_count: u64 = 0;
             let mut speech_started = false;
@@ -111,13 +127,22 @@ impl VoiceChannel {
                 std::thread::sleep(std::time::Duration::from_millis(FRAME_MS as u64));
                 let frame: Vec<i16> = {
                     let mut b = buf.lock().unwrap();
-                    if b.len() < FRAME_SAMPLES {
+                    if b.len() < native_frame_total {
                         continue;
                     }
-                    b.drain(..FRAME_SAMPLES).collect()
+                    b.drain(..native_frame_total).collect()
                 };
 
-                let is_speech = vad.is_voice_segment(&frame).unwrap_or(false);
+                // Point-decimate to produce exactly VAD_FRAME_SAMPLES mono 16 kHz samples.
+                // For each output index i, pick the closest input sample on channel 0.
+                let vad_frame: Vec<i16> = (0..VAD_FRAME_SAMPLES)
+                    .map(|i| {
+                        let src = (i * native_rate as usize / VAD_RATE as usize) * native_ch;
+                        frame.get(src).copied().unwrap_or(0)
+                    })
+                    .collect();
+
+                let is_speech = vad.is_voice_segment(&vad_frame).unwrap_or(false);
                 if is_speech {
                     speech_started = true;
                     silence_count = 0;
@@ -129,7 +154,6 @@ impl VoiceChannel {
                         break;
                     }
                 }
-
             }
             drop(stream);
             Ok(speech)
@@ -141,15 +165,15 @@ impl VoiceChannel {
             anyhow::bail!("No speech detected");
         }
 
-        // Write WAV to a temp file.
+        // Write WAV at native rate — faster-whisper resamples internally to 16 kHz.
         let wav_file = tempfile::NamedTempFile::with_suffix(".wav")?;
         let wav_path = wav_file.path().to_path_buf();
         {
             let mut writer = hound::WavWriter::create(
                 &wav_path,
                 hound::WavSpec {
-                    channels: 1,
-                    sample_rate: SAMPLE_RATE,
+                    channels: native_ch as u16,
+                    sample_rate: native_rate,
                     bits_per_sample: 16,
                     sample_format: hound::SampleFormat::Int,
                 },
