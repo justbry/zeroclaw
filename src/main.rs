@@ -225,6 +225,12 @@ Examples:
         /// Memory backend (sqlite, markdown, none)
         #[arg(long)]
         memory_backend: Option<String>,
+
+        /// Enable local voice I/O (no wake word; STT + TTS via ve.py).
+        /// Requires [channels.voice] in config and --features channel-voice build.
+        #[cfg(feature = "channel-voice")]
+        #[arg(long)]
+        voice: bool,
     },
 
     /// Start the gateway server (webhooks, websockets)
@@ -925,6 +931,8 @@ async fn main() -> Result<()> {
             max_history_messages,
             compact_context,
             memory_backend,
+            #[cfg(feature = "channel-voice")]
+            voice,
         } => {
             if let Some(level) = autonomy_level {
                 config.autonomy.level = level;
@@ -952,6 +960,8 @@ async fn main() -> Result<()> {
                 temperature,
                 peripheral,
                 true,
+                #[cfg(feature = "channel-voice")]
+                voice,
             ))
             .await
             .map(|_| ())

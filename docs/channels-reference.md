@@ -146,6 +146,7 @@ If `[channels_config.matrix]`, `[channels_config.lark]`, or `[channels_config.fe
 | Linq | webhook (`/linq`) | Yes (public HTTPS callback) |
 | iMessage | local integration | No |
 | Nostr | relay websocket (NIP-04 / NIP-17) | No |
+| Voice | local mic (cpal + webrtc-vad) | No (entirely local) |
 
 ---
 
@@ -511,6 +512,37 @@ Notes:
 [channels_config.imessage]
 allowed_contacts = ["*"]
 ```
+
+---
+
+### 4.18 Voice (channel-voice)
+
+Local voice channel — microphone capture, VAD gating, local STT and TTS via `ve.py` subprocess. No cloud API dependency.
+
+> **Build requirement:** this channel is opt-in. Build with `--features channel-voice`.
+
+```bash
+cargo build --features channel-voice
+```
+
+Minimal config for terminal voice mode (`zeroclaw agent --voice`):
+
+```toml
+[channels_config.voice]
+ve_py_path = "/path/to/zeroclaw/scripts/ve.py"
+```
+
+Full config:
+
+```toml
+[channels_config.voice]
+ve_py_path     = "/path/to/zeroclaw/scripts/ve.py"
+wake_word      = "hey claw"
+voice          = "am_adam"
+vad_silence_ms = 800
+```
+
+See [Voice Channel reference](./voice-channel.md) for full setup, available voices, and known limitations.
 
 ---
 

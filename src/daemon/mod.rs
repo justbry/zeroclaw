@@ -275,6 +275,8 @@ async fn run_heartbeat_worker(config: Config) -> Result<()> {
                 temp,
                 vec![],
                 false,
+                #[cfg(feature = "channel-voice")]
+                false,
             )
             .await
             {

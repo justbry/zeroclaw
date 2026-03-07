@@ -176,6 +176,11 @@ tempfile = "3.14"
 # Terminal QR rendering for WhatsApp Web pairing flow.
 qrcode = { version = "0.14", optional = true }
 
+# Voice channel (local STT/TTS via ve.py subprocess) — optional, enable with --features channel-voice
+cpal       = { version = "0.15", optional = true }
+webrtc-vad = { version = "0.4",  optional = true }
+hound      = { version = "3.5",  optional = true }
+
 # WhatsApp Web client (wa-rs) — optional, enable with --features whatsapp-web
 # Uses wa-rs for Bot and Client, wa-rs-core for storage traits, custom rusqlite backend avoids Diesel conflict.
 wa-rs = { version = "0.2", optional = true, default-features = false }
@@ -219,6 +224,10 @@ probe = ["dep:probe-rs"]
 rag-pdf = ["dep:pdf-extract"]
 # whatsapp-web = Native WhatsApp Web client with custom rusqlite storage backend
 whatsapp-web = ["dep:wa-rs", "dep:wa-rs-core", "dep:wa-rs-binary", "dep:wa-rs-proto", "dep:wa-rs-ureq-http", "dep:wa-rs-tokio-transport", "dep:serde-big-array", "dep:prost", "dep:qrcode"]
+# channel-voice = Local voice I/O via ve.py subprocess (cpal mic capture, webrtc-vad, hound WAV)
+# Wake word (rustpotter) is NOT included: it requires candle-core which conflicts with existing rand versions.
+# Add rustpotter support in a follow-up once the rand dependency tree is resolved.
+channel-voice = ["dep:cpal", "dep:webrtc-vad", "dep:hound"]
 
 [profile.release]
 opt-level = "z"      # Optimize for size

@@ -1044,7 +1044,7 @@ pub(crate) async fn run_tool_call_loop(
                         Some(model),
                         Some(&turn_id),
                         Some(false),
-                        Some(&parse_issue),
+                        Some(parse_issue),
                         serde_json::json!({
                             "iteration": iteration + 1,
                             "response_excerpt": truncate_with_ellipsis(
@@ -1808,6 +1808,7 @@ pub async fn run(
     temperature: f64,
     peripheral_overrides: Vec<String>,
     interactive: bool,
+    #[cfg(feature = "channel-voice")] voice_mode: bool,
 ) -> Result<String> {
     // ── Wire up agnostic subsystems ──────────────────────────────
     let base_observer = observability::create_observer(&config.observability);
@@ -2132,6 +2133,102 @@ pub async fn run(
         println!("{response}");
         observer.record_event(&ObserverEvent::TurnComplete);
     } else {
+        // skip_cli: set to true by voice mode to prevent entering rustyline.
+        // Allow unused_mut when channel-voice is off (skip_cli stays false).
+        #[allow(unused_mut)]
+        let mut skip_cli = false;
+
+        #[cfg(feature = "channel-voice")]
+        if voice_mode {
+            skip_cli = true;
+            if let Some(ref vc) = config.channels_config.voice {
+                let voice_ch =
+                    std::sync::Arc::new(crate::channels::VoiceChannel::from_config_no_wake(vc));
+                println!("Voice mode active. Speak to interact. Ctrl+C to exit.\n");
+                let (tx, mut rx) =
+                    tokio::sync::mpsc::channel::<crate::channels::traits::ChannelMessage>(4);
+                let voice_listener = std::sync::Arc::clone(&voice_ch);
+                tokio::spawn(async move {
+                    let _ = crate::channels::Channel::listen(voice_listener.as_ref(), tx).await;
+                });
+                let mut history = vec![ChatMessage::system(&system_prompt)];
+                while let Some(msg) = rx.recv().await {
+                    let transcript = msg.content.clone();
+                    if config.memory.auto_save
+                        && transcript.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
+                    {
+                        let key = autosave_memory_key("user_msg");
+                        let _ = mem
+                            .store(&key, &transcript, MemoryCategory::Conversation, None)
+                            .await;
+                    }
+                    let mem_ctx = build_context(
+                        mem.as_ref(),
+                        &transcript,
+                        config.memory.min_relevance_score,
+                    )
+                    .await;
+                    let rag_limit = if config.agent.compact_context { 2 } else { 5 };
+                    let hw_ctx = hardware_rag
+                        .as_ref()
+                        .map(|r| {
+                            build_hardware_context(r, &transcript, &board_names, rag_limit)
+                        })
+                        .unwrap_or_default();
+                    let context = format!("{mem_ctx}{hw_ctx}");
+                    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z");
+                    let enriched = if context.is_empty() {
+                        format!("[{now}] {transcript}")
+                    } else {
+                        format!("{context}[{now}] {transcript}")
+                    };
+                    history.push(ChatMessage::user(&enriched));
+                    let response = match run_tool_call_loop(
+                        provider.as_ref(),
+                        &mut history,
+                        &tools_registry,
+                        observer.as_ref(),
+                        provider_name,
+                        model_name,
+                        temperature,
+                        false,
+                        approval_manager.as_ref(),
+                        "voice",
+                        &config.multimodal,
+                        config.agent.max_tool_iterations,
+                        None,
+                        None,
+                        None,
+                        &[],
+                    )
+                    .await
+                    {
+                        Ok(r) => r,
+                        Err(e) => {
+                            eprintln!("\nVoice agent error: {e}\n");
+                            continue;
+                        }
+                    };
+                    final_output = response.clone();
+                    println!("{response}");
+                    observer.record_event(&ObserverEvent::TurnComplete);
+                    let send_msg =
+                        crate::channels::traits::SendMessage::new(response, "voice");
+                    if let Err(e) =
+                        crate::channels::Channel::send(voice_ch.as_ref(), &send_msg).await
+                    {
+                        tracing::warn!("Voice TTS error: {e}");
+                    }
+                    trim_history(&mut history, config.agent.max_history_messages);
+                }
+            } else {
+                anyhow::bail!(
+                    "--voice requires [channels.voice] in config.toml and --features channel-voice build"
+                );
+            }
+        }
+
+        if !skip_cli {
         println!("🦀 ZeroClaw Interactive Mode");
         println!("Type /help for commands.\n");
         let cli = crate::channels::CliChannel::new();
@@ -2293,6 +2390,7 @@ pub async fn run(
             // Hard cap as a safety net.
             trim_history(&mut history, config.agent.max_history_messages);
         }
+        } // end if !skip_cli
     }
 
     let duration = start.elapsed();

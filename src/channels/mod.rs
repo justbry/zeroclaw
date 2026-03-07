@@ -37,6 +37,8 @@ pub mod telegram;
 pub mod traits;
 pub mod transcription;
 pub mod wati;
+#[cfg(feature = "channel-voice")]
+pub mod voice;
 pub mod whatsapp;
 #[cfg(feature = "whatsapp-web")]
 pub mod whatsapp_storage;
@@ -65,6 +67,8 @@ pub use slack::SlackChannel;
 pub use telegram::TelegramChannel;
 pub use traits::{Channel, SendMessage};
 pub use wati::WatiChannel;
+#[cfg(feature = "channel-voice")]
+pub use voice::VoiceChannel;
 pub use whatsapp::WhatsAppChannel;
 #[cfg(feature = "whatsapp-web")]
 pub use whatsapp_web::WhatsAppWebChannel;
@@ -4670,6 +4674,14 @@ fn collect_configured_channels(
         channels.push(ConfiguredChannel {
             display_name: "ClawdTalk",
             channel: Arc::new(ClawdTalkChannel::new(ct.clone())),
+        });
+    }
+
+    #[cfg(feature = "channel-voice")]
+    if let Some(ref vc) = config.channels_config.voice {
+        channels.push(ConfiguredChannel {
+            display_name: "Voice",
+            channel: Arc::new(VoiceChannel::from_config(vc)),
         });
     }
 

@@ -3334,6 +3334,9 @@ pub struct ChannelsConfig {
     pub nostr: Option<NostrConfig>,
     /// ClawdTalk voice channel configuration.
     pub clawdtalk: Option<crate::channels::clawdtalk::ClawdTalkConfig>,
+    /// Local voice channel (wake word + local STT/TTS via ve.py).
+    #[cfg(feature = "channel-voice")]
+    pub voice: Option<VoiceConfig>,
     /// Base timeout in seconds for processing a single channel message (LLM + tools).
     /// Runtime uses this as a per-turn budget that scales with tool-loop depth
     /// (up to 4x, capped) so one slow/retried model call does not consume the
@@ -3472,6 +3475,8 @@ impl Default for ChannelsConfig {
             qq: None,
             nostr: None,
             clawdtalk: None,
+            #[cfg(feature = "channel-voice")]
+            voice: None,
             message_timeout_secs: default_channel_message_timeout_secs(),
         }
     }
@@ -3836,6 +3841,51 @@ impl ChannelConfig for WebhookConfig {
     }
     fn desc() -> &'static str {
         "HTTP endpoint"
+    }
+}
+
+/// Local voice channel configuration (ve.py subprocess, local STT/TTS).
+#[cfg(feature = "channel-voice")]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct VoiceConfig {
+    /// Path to ve.py script (run via `uv run ve.py`).
+    pub ve_py_path: String,
+    /// Wake word phrase (daemon mode only, e.g. "hey claw").
+    #[serde(default = "default_voice_wake_word")]
+    pub wake_word: String,
+    /// Path to rustpotter .rpw model file (daemon mode only; omit to skip wake word).
+    #[serde(default)]
+    pub wake_model_path: Option<String>,
+    /// Kokoro voice ID for TTS (e.g. "am_adam", "af").
+    #[serde(default = "default_voice_id")]
+    pub voice: String,
+    /// Milliseconds of silence that ends an utterance.
+    #[serde(default = "default_vad_silence_ms")]
+    pub vad_silence_ms: u64,
+}
+
+#[cfg(feature = "channel-voice")]
+fn default_voice_wake_word() -> String {
+    "hey claw".into()
+}
+
+#[cfg(feature = "channel-voice")]
+fn default_voice_id() -> String {
+    "af".into()
+}
+
+#[cfg(feature = "channel-voice")]
+fn default_vad_silence_ms() -> u64 {
+    800
+}
+
+#[cfg(feature = "channel-voice")]
+impl ChannelConfig for VoiceConfig {
+    fn name() -> &'static str {
+        "Voice"
+    }
+    fn desc() -> &'static str {
+        "Local voice channel via ve.py"
     }
 }
 
@@ -7317,6 +7367,8 @@ default_temperature = 0.7
                 qq: None,
                 nostr: None,
                 clawdtalk: None,
+                #[cfg(feature = "channel-voice")]
+                voice: None,
                 message_timeout_secs: 300,
             },
             memory: MemoryConfig::default(),
@@ -8318,6 +8370,8 @@ allowed_users = ["@ops:matrix.org"]
             qq: None,
             nostr: None,
             clawdtalk: None,
+            #[cfg(feature = "channel-voice")]
+            voice: None,
             message_timeout_secs: 300,
         };
         let toml_str = toml::to_string_pretty(&c).unwrap();
@@ -8634,6 +8688,8 @@ channel_id = "C123"
             qq: None,
             nostr: None,
             clawdtalk: None,
+            #[cfg(feature = "channel-voice")]
+            voice: None,
             message_timeout_secs: 300,
         };
         let toml_str = toml::to_string_pretty(&c).unwrap();
