@@ -105,7 +105,7 @@ All fields live under `[channels_config.voice]`.
 | `ve_py_path` | (required) | Absolute path to `ve.py`. |
 | `wake_word` | `"hey claw"` | Wake phrase for daemon mode (not active yet). |
 | `wake_model_path` | `null` | Path to a rustpotter `.rpw` model file. Omit for terminal mode (no wake word). |
-| `voice` | `"af"` | Kokoro TTS voice ID. See `uv run ve.py list-voices` for options. |
+| `voice` | `"af"` | Kokoro TTS voice ID. See `uv run ve.py voices` for options. |
 | `vad_silence_ms` | `800` | Milliseconds of silence that ends an utterance. |
 
 ### Minimal config for `--voice` terminal mode
@@ -129,7 +129,7 @@ vad_silence_ms = 800
 
 ## Available Voices
 
-Run `uv run scripts/ve.py list-voices` to see available Kokoro voices:
+Run `uv run scripts/ve.py voices` to see available Kokoro voices:
 
 | ID | Description |
 |---|---|
