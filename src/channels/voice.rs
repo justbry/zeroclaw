@@ -322,6 +322,10 @@ impl VoiceChannel {
             let mut embed_buf: Vec<Vec<f32>> = Vec::with_capacity(CLS_WINDOW + 1);
             let mut frame_idx: u64 = 0;
             let mut last_score: f32 = -1.0;
+            // Consecutive frames above threshold required to trigger — filters single-frame
+            // noise spikes while adding only ~32ms latency to real wake word bursts.
+            let mut above_threshold_streak: u32 = 0;
+            const TRIGGER_STREAK: u32 = 2;
 
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -502,7 +506,12 @@ impl VoiceChannel {
                         last_score = score;
                     }
                     if score > score_threshold {
-                        return Ok(());
+                        above_threshold_streak += 1;
+                        if above_threshold_streak >= TRIGGER_STREAK {
+                            return Ok(());
+                        }
+                    } else {
+                        above_threshold_streak = 0;
                     }
                 }
             }
