@@ -3853,7 +3853,9 @@ pub struct VoiceConfig {
     /// Wake word phrase (daemon mode only, e.g. "hey claw").
     #[serde(default = "default_voice_wake_word")]
     pub wake_word: String,
-    /// Path to rustpotter .rpw model file (daemon mode only; omit to skip wake word).
+    /// Directory containing OpenWakeWord ONNX model files (melspectrogram.onnx,
+    /// embedding_model.onnx, and a classifier .onnx such as hey_jarvis_v0.1.onnx).
+    /// Any non-None value enables daemon mode. Requires channel-voice-wakeword feature.
     #[serde(default)]
     pub wake_model_path: Option<String>,
     /// Kokoro voice ID for TTS (e.g. "am_adam", "af").
@@ -3862,6 +3864,29 @@ pub struct VoiceConfig {
     /// Milliseconds of silence that ends an utterance.
     #[serde(default = "default_vad_silence_ms")]
     pub vad_silence_ms: u64,
+    /// Use macOS `say` for TTS instead of ve.py. macOS only.
+    #[serde(default)]
+    pub use_system_tts: bool,
+    /// macOS voice name for `say -v`. Omit for system default. List with: `say -v '?'`
+    #[serde(default)]
+    pub say_voice: Option<String>,
+    /// Path to whisper.cpp GGUF model file (e.g. ggml-base.bin). Required with channel-voice-whisper.
+    #[serde(default)]
+    #[cfg(feature = "channel-voice-whisper")]
+    pub whisper_model_path: Option<String>,
+    /// Wake word detection score threshold (0.0–1.0). Default 0.1. Lower to increase
+    /// sensitivity (more false positives); raise to require stronger matches.
+    /// Requires channel-voice-wakeword feature.
+    #[cfg(feature = "channel-voice-wakeword")]
+    #[serde(default = "default_wake_score_threshold")]
+    pub wake_score_threshold: f32,
+    /// Gain multiplier applied to mic audio before wake word inference. Default 50.0.
+    /// Compensates for quiet laptop mics: OWW models expect speech peaks ~5000–20000
+    /// (int16 scale); most laptop mics via cpal produce ~200–500 without boost.
+    /// Requires channel-voice-wakeword feature.
+    #[cfg(feature = "channel-voice-wakeword")]
+    #[serde(default = "default_wake_audio_gain")]
+    pub wake_audio_gain: f32,
 }
 
 #[cfg(feature = "channel-voice")]
@@ -3877,6 +3902,16 @@ fn default_voice_id() -> String {
 #[cfg(feature = "channel-voice")]
 fn default_vad_silence_ms() -> u64 {
     800
+}
+
+#[cfg(feature = "channel-voice-wakeword")]
+fn default_wake_score_threshold() -> f32 {
+    0.1
+}
+
+#[cfg(feature = "channel-voice-wakeword")]
+fn default_wake_audio_gain() -> f32 {
+    3.0
 }
 
 #[cfg(feature = "channel-voice")]
