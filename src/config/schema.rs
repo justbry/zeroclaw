@@ -3848,7 +3848,9 @@ impl ChannelConfig for WebhookConfig {
 #[cfg(feature = "channel-voice")]
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct VoiceConfig {
-    /// Path to ve.py script (run via `uv run ve.py`).
+    /// Path to ve.py script (run via `uv run ve.py`). Optional when using
+    /// channel-voice-whisper (in-process STT) and use_system_tts = true.
+    #[serde(default)]
     pub ve_py_path: String,
     /// Wake word phrase (daemon mode only, e.g. "hey claw").
     #[serde(default = "default_voice_wake_word")]

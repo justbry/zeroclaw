@@ -1119,6 +1119,11 @@ impl Channel for VoiceChannel {
     }
 
     async fn health_check(&self) -> bool {
+        // ve.py is only required when not using in-process whisper + system TTS.
+        #[cfg(feature = "channel-voice-whisper")]
+        if self.use_system_tts || self.ve_py_path.as_os_str().is_empty() {
+            return true;
+        }
         self.ve_py_path.exists()
     }
 }
