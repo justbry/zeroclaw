@@ -1828,6 +1828,7 @@ pub async fn run(
         config.api_key.as_deref(),
     )?);
     tracing::info!(backend = mem.name(), "Memory initialized");
+    tracing::debug!(path = %config.config_path.display(), "Config loaded from");
 
     // ── Peripherals (merge peripheral tools into registry) ─
     if !peripheral_overrides.is_empty() {
@@ -2142,8 +2143,7 @@ pub async fn run(
         if voice_mode {
             skip_cli = true;
             if let Some(ref vc) = config.channels_config.voice {
-                let voice_ch =
-                    std::sync::Arc::new(crate::channels::VoiceChannel::from_config_no_wake(vc));
+                let voice_ch = std::sync::Arc::new(crate::channels::VoiceChannel::from_config(vc));
                 println!("Voice mode active. Speak to interact. Ctrl+C to exit.\n");
                 let (tx, mut rx) =
                     tokio::sync::mpsc::channel::<crate::channels::traits::ChannelMessage>(4);
@@ -2153,7 +2153,9 @@ pub async fn run(
                 });
                 let mut history = vec![ChatMessage::system(&system_prompt)];
                 while let Some(msg) = rx.recv().await {
+                    let turn_start = Instant::now();
                     let transcript = msg.content.clone();
+                    tracing::debug!("voice turn: transcript received, starting pipeline");
                     if config.memory.auto_save
                         && transcript.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
                     {
@@ -2162,18 +2164,18 @@ pub async fn run(
                             .store(&key, &transcript, MemoryCategory::Conversation, None)
                             .await;
                     }
-                    let mem_ctx = build_context(
-                        mem.as_ref(),
-                        &transcript,
-                        config.memory.min_relevance_score,
-                    )
-                    .await;
+                    let t_mem = Instant::now();
+                    let mem_ctx =
+                        build_context(mem.as_ref(), &transcript, config.memory.min_relevance_score)
+                            .await;
+                    tracing::debug!(
+                        elapsed_ms = t_mem.elapsed().as_millis(),
+                        "voice turn: memory context built"
+                    );
                     let rag_limit = if config.agent.compact_context { 2 } else { 5 };
                     let hw_ctx = hardware_rag
                         .as_ref()
-                        .map(|r| {
-                            build_hardware_context(r, &transcript, &board_names, rag_limit)
-                        })
+                        .map(|r| build_hardware_context(r, &transcript, &board_names, rag_limit))
                         .unwrap_or_default();
                     let context = format!("{mem_ctx}{hw_ctx}");
                     let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z");
@@ -2183,6 +2185,8 @@ pub async fn run(
                         format!("{context}[{now}] {transcript}")
                     };
                     history.push(ChatMessage::user(&enriched));
+                    let t_llm = Instant::now();
+                    tracing::debug!("voice turn: sending to LLM");
                     let response = match run_tool_call_loop(
                         provider.as_ref(),
                         &mut history,
@@ -2209,11 +2213,15 @@ pub async fn run(
                             continue;
                         }
                     };
+                    tracing::debug!(
+                        llm_ms = t_llm.elapsed().as_millis(),
+                        total_ms = turn_start.elapsed().as_millis(),
+                        "voice turn: LLM response received"
+                    );
                     final_output = response.clone();
                     println!("{response}");
                     observer.record_event(&ObserverEvent::TurnComplete);
-                    let send_msg =
-                        crate::channels::traits::SendMessage::new(response, "voice");
+                    let send_msg = crate::channels::traits::SendMessage::new(response, "voice");
                     if let Err(e) =
                         crate::channels::Channel::send(voice_ch.as_ref(), &send_msg).await
                     {
@@ -2229,167 +2237,170 @@ pub async fn run(
         }
 
         if !skip_cli {
-        println!("🦀 ZeroClaw Interactive Mode");
-        println!("Type /help for commands.\n");
-        let cli = crate::channels::CliChannel::new();
+            println!("🦀 ZeroClaw Interactive Mode");
+            println!("Type /help for commands.\n");
+            let cli = crate::channels::CliChannel::new();
 
-        // Persistent conversation history across turns
-        let mut history = vec![ChatMessage::system(&system_prompt)];
-        // Reusable readline editor for UTF-8 input support
-        let mut rl = rustyline::DefaultEditor::new()?;
+            // Persistent conversation history across turns
+            let mut history = vec![ChatMessage::system(&system_prompt)];
+            // Reusable readline editor for UTF-8 input support
+            let mut rl = rustyline::DefaultEditor::new()?;
 
-        loop {
-            let input = match rl.readline("> ") {
-                Ok(line) => line,
-                Err(ReadlineError::Interrupted | ReadlineError::Eof) => {
-                    break;
-                }
-                Err(e) => {
-                    eprintln!("\nError reading input: {e}\n");
-                    break;
-                }
-            };
+            loop {
+                let input = match rl.readline("> ") {
+                    Ok(line) => line,
+                    Err(ReadlineError::Interrupted | ReadlineError::Eof) => {
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("\nError reading input: {e}\n");
+                        break;
+                    }
+                };
 
-            let user_input = input.trim().to_string();
-            if user_input.is_empty() {
-                continue;
-            }
-            rl.add_history_entry(&input)?;
-            match user_input.as_str() {
-                "/quit" | "/exit" => break,
-                "/help" => {
-                    println!("Available commands:");
-                    println!("  /help        Show this help message");
-                    println!("  /clear /new  Clear conversation history");
-                    println!("  /quit /exit  Exit interactive mode\n");
+                let user_input = input.trim().to_string();
+                if user_input.is_empty() {
                     continue;
                 }
-                "/clear" | "/new" => {
-                    println!(
-                        "This will clear the current conversation and delete all session memory."
-                    );
-                    println!("Core memories (long-term facts/preferences) will be preserved.");
-                    let confirm = rl.readline("Continue? [y/N] ").unwrap_or_default();
-
-                    if !matches!(confirm.trim().to_lowercase().as_str(), "y" | "yes") {
-                        println!("Cancelled.\n");
+                rl.add_history_entry(&input)?;
+                match user_input.as_str() {
+                    "/quit" | "/exit" => break,
+                    "/help" => {
+                        println!("Available commands:");
+                        println!("  /help        Show this help message");
+                        println!("  /clear /new  Clear conversation history");
+                        println!("  /quit /exit  Exit interactive mode\n");
                         continue;
                     }
+                    "/clear" | "/new" => {
+                        println!(
+                        "This will clear the current conversation and delete all session memory."
+                    );
+                        println!("Core memories (long-term facts/preferences) will be preserved.");
+                        let confirm = rl.readline("Continue? [y/N] ").unwrap_or_default();
 
-                    // Ensure prior prompts are not navigable after reset.
-                    rl.clear_history()?;
-                    history.clear();
-                    history.push(ChatMessage::system(&system_prompt));
-                    // Clear conversation and daily memory
-                    let mut cleared = 0;
-                    for category in [MemoryCategory::Conversation, MemoryCategory::Daily] {
-                        let entries = mem.list(Some(&category), None).await.unwrap_or_default();
-                        for entry in entries {
-                            if mem.forget(&entry.key).await.unwrap_or(false) {
-                                cleared += 1;
+                        if !matches!(confirm.trim().to_lowercase().as_str(), "y" | "yes") {
+                            println!("Cancelled.\n");
+                            continue;
+                        }
+
+                        // Ensure prior prompts are not navigable after reset.
+                        rl.clear_history()?;
+                        history.clear();
+                        history.push(ChatMessage::system(&system_prompt));
+                        // Clear conversation and daily memory
+                        let mut cleared = 0;
+                        for category in [MemoryCategory::Conversation, MemoryCategory::Daily] {
+                            let entries = mem.list(Some(&category), None).await.unwrap_or_default();
+                            for entry in entries {
+                                if mem.forget(&entry.key).await.unwrap_or(false) {
+                                    cleared += 1;
+                                }
                             }
                         }
+                        if cleared > 0 {
+                            println!("Conversation cleared ({cleared} memory entries removed).\n");
+                        } else {
+                            println!("Conversation cleared.\n");
+                        }
+                        continue;
                     }
-                    if cleared > 0 {
-                        println!("Conversation cleared ({cleared} memory entries removed).\n");
-                    } else {
-                        println!("Conversation cleared.\n");
-                    }
-                    continue;
+                    _ => {}
                 }
-                _ => {}
-            }
 
-            // Auto-save conversation turns (skip short/trivial messages)
-            if config.memory.auto_save && user_input.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS {
-                let user_key = autosave_memory_key("user_msg");
-                let _ = mem
-                    .store(&user_key, &user_input, MemoryCategory::Conversation, None)
-                    .await;
-            }
+                // Auto-save conversation turns (skip short/trivial messages)
+                if config.memory.auto_save
+                    && user_input.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
+                {
+                    let user_key = autosave_memory_key("user_msg");
+                    let _ = mem
+                        .store(&user_key, &user_input, MemoryCategory::Conversation, None)
+                        .await;
+                }
 
-            // Inject memory + hardware RAG context into user message
-            let mem_context =
-                build_context(mem.as_ref(), &user_input, config.memory.min_relevance_score).await;
-            let rag_limit = if config.agent.compact_context { 2 } else { 5 };
-            let hw_context = hardware_rag
-                .as_ref()
-                .map(|r| build_hardware_context(r, &user_input, &board_names, rag_limit))
-                .unwrap_or_default();
-            let context = format!("{mem_context}{hw_context}");
-            let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z");
-            let enriched = if context.is_empty() {
-                format!("[{now}] {user_input}")
-            } else {
-                format!("{context}[{now}] {user_input}")
-            };
+                // Inject memory + hardware RAG context into user message
+                let mem_context =
+                    build_context(mem.as_ref(), &user_input, config.memory.min_relevance_score)
+                        .await;
+                let rag_limit = if config.agent.compact_context { 2 } else { 5 };
+                let hw_context = hardware_rag
+                    .as_ref()
+                    .map(|r| build_hardware_context(r, &user_input, &board_names, rag_limit))
+                    .unwrap_or_default();
+                let context = format!("{mem_context}{hw_context}");
+                let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %Z");
+                let enriched = if context.is_empty() {
+                    format!("[{now}] {user_input}")
+                } else {
+                    format!("{context}[{now}] {user_input}")
+                };
 
-            history.push(ChatMessage::user(&enriched));
+                history.push(ChatMessage::user(&enriched));
 
-            let response = match run_tool_call_loop(
-                provider.as_ref(),
-                &mut history,
-                &tools_registry,
-                observer.as_ref(),
-                provider_name,
-                model_name,
-                temperature,
-                false,
-                approval_manager.as_ref(),
-                channel_name,
-                &config.multimodal,
-                config.agent.max_tool_iterations,
-                None,
-                None,
-                None,
-                &[],
-            )
-            .await
-            {
-                Ok(resp) => resp,
-                Err(e) => {
-                    if is_tool_iteration_limit_error(&e) {
-                        let pause_notice = format!(
+                let response = match run_tool_call_loop(
+                    provider.as_ref(),
+                    &mut history,
+                    &tools_registry,
+                    observer.as_ref(),
+                    provider_name,
+                    model_name,
+                    temperature,
+                    false,
+                    approval_manager.as_ref(),
+                    channel_name,
+                    &config.multimodal,
+                    config.agent.max_tool_iterations,
+                    None,
+                    None,
+                    None,
+                    &[],
+                )
+                .await
+                {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        if is_tool_iteration_limit_error(&e) {
+                            let pause_notice = format!(
                             "⚠️ Reached tool-iteration limit ({}). Context and progress are preserved. \
                             Reply \"continue\" to resume, or increase `agent.max_tool_iterations` in config.",
                             config.agent.max_tool_iterations.max(DEFAULT_MAX_TOOL_ITERATIONS)
                         );
-                        history.push(ChatMessage::assistant(&pause_notice));
-                        eprintln!("\n{pause_notice}\n");
+                            history.push(ChatMessage::assistant(&pause_notice));
+                            eprintln!("\n{pause_notice}\n");
+                            continue;
+                        }
+                        eprintln!("\nError: {e}\n");
                         continue;
                     }
-                    eprintln!("\nError: {e}\n");
-                    continue;
+                };
+                final_output = response.clone();
+                if let Err(e) = crate::channels::Channel::send(
+                    &cli,
+                    &crate::channels::traits::SendMessage::new(format!("\n{response}\n"), "user"),
+                )
+                .await
+                {
+                    eprintln!("\nError sending CLI response: {e}\n");
                 }
-            };
-            final_output = response.clone();
-            if let Err(e) = crate::channels::Channel::send(
-                &cli,
-                &crate::channels::traits::SendMessage::new(format!("\n{response}\n"), "user"),
-            )
-            .await
-            {
-                eprintln!("\nError sending CLI response: {e}\n");
-            }
-            observer.record_event(&ObserverEvent::TurnComplete);
+                observer.record_event(&ObserverEvent::TurnComplete);
 
-            // Auto-compaction before hard trimming to preserve long-context signal.
-            if let Ok(compacted) = auto_compact_history(
-                &mut history,
-                provider.as_ref(),
-                model_name,
-                config.agent.max_history_messages,
-            )
-            .await
-            {
-                if compacted {
-                    println!("🧹 Auto-compaction complete");
+                // Auto-compaction before hard trimming to preserve long-context signal.
+                if let Ok(compacted) = auto_compact_history(
+                    &mut history,
+                    provider.as_ref(),
+                    model_name,
+                    config.agent.max_history_messages,
+                )
+                .await
+                {
+                    if compacted {
+                        println!("🧹 Auto-compaction complete");
+                    }
                 }
-            }
 
-            // Hard cap as a safety net.
-            trim_history(&mut history, config.agent.max_history_messages);
-        }
+                // Hard cap as a safety net.
+                trim_history(&mut history, config.agent.max_history_messages);
+            }
         } // end if !skip_cli
     }
 
