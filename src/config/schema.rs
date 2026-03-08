@@ -3906,12 +3906,12 @@ fn default_vad_silence_ms() -> u64 {
 
 #[cfg(feature = "channel-voice-wakeword")]
 fn default_wake_score_threshold() -> f32 {
-    0.1
+    0.05
 }
 
 #[cfg(feature = "channel-voice-wakeword")]
 fn default_wake_audio_gain() -> f32 {
-    3.0
+    5.0
 }
 
 #[cfg(feature = "channel-voice")]
