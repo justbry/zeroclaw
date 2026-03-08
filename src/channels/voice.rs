@@ -95,6 +95,11 @@ pub struct VoiceChannel {
     /// Wake word phrase shown in logs and startup message (e.g. "hey jarvis").
     #[cfg(feature = "channel-voice-wakeword")]
     wake_word: String,
+    /// Set to `true` while the agent is speaking (TTS in flight). Prevents
+    /// wake word re-arming during TTS playback and suppresses echo-triggered
+    /// wakeups inside the OWW classifier loop.
+    #[cfg(feature = "channel-voice-wakeword")]
+    agent_busy: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl VoiceChannel {
@@ -126,6 +131,8 @@ impl VoiceChannel {
             wake_audio_gain: cfg.wake_audio_gain,
             #[cfg(feature = "channel-voice-wakeword")]
             wake_word: cfg.wake_word.clone(),
+            #[cfg(feature = "channel-voice-wakeword")]
+            agent_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -153,6 +160,8 @@ impl VoiceChannel {
             wake_audio_gain: cfg.wake_audio_gain,
             #[cfg(feature = "channel-voice-wakeword")]
             wake_word: cfg.wake_word.clone(),
+            #[cfg(feature = "channel-voice-wakeword")]
+            agent_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -206,12 +215,13 @@ impl VoiceChannel {
         // 80 ms of audio at 16 kHz — minimum input frame for OWW mel model.
         const KWS_RATE: u32 = 16_000;
         const KWS_CHUNK: usize = 1280; // 80 ms × 16 kHz
-        // Rolling window sizes required by the pre-trained OWW models.
+                                       // Rolling window sizes required by the pre-trained OWW models.
         const MEL_WINDOW: usize = 76; // embedding model context
         const CLS_WINDOW: usize = 16; // classifier context
         let score_threshold = self.wake_score_threshold;
         let audio_gain = self.wake_audio_gain;
         let models = Arc::clone(models);
+        let agent_busy = Arc::clone(&self.agent_busy);
 
         let host = cpal::default_host();
         let device = host
@@ -508,6 +518,11 @@ impl VoiceChannel {
                     if score > score_threshold {
                         above_threshold_streak += 1;
                         if above_threshold_streak >= TRIGGER_STREAK {
+                            // Don't trigger while agent is still speaking — discard echo.
+                            if agent_busy.load(Ordering::Acquire) {
+                                above_threshold_streak = 0;
+                                continue;
+                            }
                             return Ok(());
                         }
                     } else {
@@ -533,7 +548,7 @@ impl VoiceChannel {
 
         const VAD_RATE: u32 = 16_000;
         const FRAME_MS: usize = 20; // webrtc-vad requires 10/20/30 ms frames
-        // webrtc-vad needs exactly this many 16 kHz samples per frame
+                                    // webrtc-vad needs exactly this many 16 kHz samples per frame
         const VAD_FRAME_SAMPLES: usize = (VAD_RATE as usize * FRAME_MS) / 1000; // 320
 
         let silence_frames: u64 = (self.vad_silence_ms / FRAME_MS as u64).max(1);
@@ -564,111 +579,116 @@ impl VoiceChannel {
         // Spawn a blocking thread to run the cpal stream and VAD gating.
         // Returns (native-rate speech samples, 16kHz mono whisper buffer).
         // The whisper buffer is only populated when channel-voice-whisper is enabled.
-        let handle = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<i16>, Vec<i16>)> {
-            let mut vad = webrtc_vad::Vad::new_with_rate_and_mode(
-                webrtc_vad::SampleRate::Rate16kHz,
-                webrtc_vad::VadMode::VeryAggressive,
-            );
+        let handle =
+            tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<i16>, Vec<i16>)> {
+                let mut vad = webrtc_vad::Vad::new_with_rate_and_mode(
+                    webrtc_vad::SampleRate::Rate16kHz,
+                    webrtc_vad::VadMode::VeryAggressive,
+                );
 
-            let buf: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::new()));
-            let buf_c = Arc::clone(&buf);
+                let buf: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::new()));
+                let buf_c = Arc::clone(&buf);
 
-            let stream = device.build_input_stream(
-                &stream_config,
-                move |data: &[f32], _| {
-                    let samples: Vec<i16> = data
-                        .iter()
-                        .map(|&s| {
-                            #[allow(clippy::cast_possible_truncation)]
-                            let v = (s * 32767.0).clamp(-32768.0, 32767.0) as i16;
-                            v
+                let stream = device.build_input_stream(
+                    &stream_config,
+                    move |data: &[f32], _| {
+                        let samples: Vec<i16> = data
+                            .iter()
+                            .map(|&s| {
+                                #[allow(clippy::cast_possible_truncation)]
+                                let v = (s * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                                v
+                            })
+                            .collect();
+                        buf_c.lock().unwrap().extend_from_slice(&samples);
+                    },
+                    |e| tracing::warn!("cpal input error: {e}"),
+                    None,
+                )?;
+                stream.play()?;
+
+                // speech stores native-rate multi-channel samples (written verbatim to WAV).
+                let mut speech: Vec<i16> = Vec::new();
+                // whisper_buf collects 16kHz mono i16 frames for in-process STT.
+                #[cfg(feature = "channel-voice-whisper")]
+                let mut whisper_buf: Vec<i16> = Vec::new();
+                #[cfg(not(feature = "channel-voice-whisper"))]
+                let whisper_buf: Vec<i16> = Vec::new();
+                let mut silence_count: u64 = 0;
+                let mut speech_started = false;
+                let mut speech_frame_count: u64 = 0; // frames classified as speech
+                let mut frame_count: u64 = 0;
+                // Minimum sustained speech frames before we accept the utterance.
+                // 10 frames = 200 ms — filters out noise spikes that whisper transcribes as "".
+                const MIN_SPEECH_FRAMES: u64 = 10;
+
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(FRAME_MS as u64));
+                    let frame: Vec<i16> = {
+                        let mut b = buf.lock().unwrap();
+                        if b.len() < native_frame_total {
+                            continue;
+                        }
+                        b.drain(..native_frame_total).collect()
+                    };
+
+                    frame_count += 1;
+
+                    // Point-decimate to produce exactly VAD_FRAME_SAMPLES mono 16 kHz samples.
+                    // For each output index i, pick the closest input sample on channel 0.
+                    let vad_frame: Vec<i16> = (0..VAD_FRAME_SAMPLES)
+                        .map(|i| {
+                            let src = (i * native_rate as usize / VAD_RATE as usize) * native_ch;
+                            frame.get(src).copied().unwrap_or(0)
                         })
                         .collect();
-                    buf_c.lock().unwrap().extend_from_slice(&samples);
-                },
-                |e| tracing::warn!("cpal input error: {e}"),
-                None,
-            )?;
-            stream.play()?;
 
-            // speech stores native-rate multi-channel samples (written verbatim to WAV).
-            let mut speech: Vec<i16> = Vec::new();
-            // whisper_buf collects 16kHz mono i16 frames for in-process STT.
-            #[cfg(feature = "channel-voice-whisper")]
-            let mut whisper_buf: Vec<i16> = Vec::new();
-            #[cfg(not(feature = "channel-voice-whisper"))]
-            let whisper_buf: Vec<i16> = Vec::new();
-            let mut silence_count: u64 = 0;
-            let mut speech_started = false;
-            let mut speech_frame_count: u64 = 0; // frames classified as speech
-            let mut frame_count: u64 = 0;
-            // Minimum sustained speech frames before we accept the utterance.
-            // 10 frames = 200 ms — filters out noise spikes that whisper transcribes as "".
-            const MIN_SPEECH_FRAMES: u64 = 10;
-
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(FRAME_MS as u64));
-                let frame: Vec<i16> = {
-                    let mut b = buf.lock().unwrap();
-                    if b.len() < native_frame_total {
-                        continue;
+                    // Energy gate: frames below this peak are treated as silence regardless of VAD.
+                    // Filters out ambient noise (peaks ~50–150) while passing real speech (300+).
+                    const MIN_SPEECH_PEAK: u16 = 300;
+                    let peak = vad_frame
+                        .iter()
+                        .map(|s| s.unsigned_abs())
+                        .max()
+                        .unwrap_or(0);
+                    let is_speech = peak >= MIN_SPEECH_PEAK
+                        && vad.is_voice_segment(&vad_frame).unwrap_or(false);
+                    // Log every 100 frames (~2s) so the user can see mic activity.
+                    if frame_count % 100 == 0 {
+                        tracing::debug!(frame = frame_count, is_speech, peak, "vad frame");
                     }
-                    b.drain(..native_frame_total).collect()
-                };
-
-                frame_count += 1;
-
-                // Point-decimate to produce exactly VAD_FRAME_SAMPLES mono 16 kHz samples.
-                // For each output index i, pick the closest input sample on channel 0.
-                let vad_frame: Vec<i16> = (0..VAD_FRAME_SAMPLES)
-                    .map(|i| {
-                        let src = (i * native_rate as usize / VAD_RATE as usize) * native_ch;
-                        frame.get(src).copied().unwrap_or(0)
-                    })
-                    .collect();
-
-                // Energy gate: frames below this peak are treated as silence regardless of VAD.
-                // Filters out ambient noise (peaks ~50–150) while passing real speech (300+).
-                const MIN_SPEECH_PEAK: u16 = 300;
-                let peak = vad_frame.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-                let is_speech = peak >= MIN_SPEECH_PEAK
-                    && vad.is_voice_segment(&vad_frame).unwrap_or(false);
-                // Log every 100 frames (~2s) so the user can see mic activity.
-                if frame_count % 100 == 0 {
-                    tracing::debug!(frame = frame_count, is_speech, peak, "vad frame");
-                }
-                if is_speech {
-                    speech_started = true;
-                    silence_count = 0;
-                    speech_frame_count += 1;
-                    speech.extend_from_slice(&frame);
-                    #[cfg(feature = "channel-voice-whisper")]
-                    whisper_buf.extend_from_slice(&vad_frame);
-                } else if speech_started {
-                    silence_count += 1;
-                    speech.extend_from_slice(&frame);
-                    if silence_count >= silence_frames_c {
-                        if speech_frame_count < MIN_SPEECH_FRAMES {
-                            // Too short — likely noise. Reset and keep listening.
-                            tracing::debug!(
-                                speech_frames = speech_frame_count,
-                                "utterance too short, discarding (likely noise)"
-                            );
-                            speech.clear();
-                            #[cfg(feature = "channel-voice-whisper")]
-                            whisper_buf.clear();
-                            silence_count = 0;
-                            speech_started = false;
-                            speech_frame_count = 0;
-                        } else {
-                            break;
+                    if is_speech {
+                        speech_started = true;
+                        silence_count = 0;
+                        speech_frame_count += 1;
+                        speech.extend_from_slice(&frame);
+                        #[cfg(feature = "channel-voice-whisper")]
+                        whisper_buf.extend_from_slice(&vad_frame);
+                    } else if speech_started {
+                        silence_count += 1;
+                        speech.extend_from_slice(&frame);
+                        if silence_count >= silence_frames_c {
+                            if speech_frame_count < MIN_SPEECH_FRAMES {
+                                // Too short — likely noise. Reset and keep listening.
+                                tracing::debug!(
+                                    speech_frames = speech_frame_count,
+                                    "utterance too short, discarding (likely noise)"
+                                );
+                                speech.clear();
+                                #[cfg(feature = "channel-voice-whisper")]
+                                whisper_buf.clear();
+                                silence_count = 0;
+                                speech_started = false;
+                                speech_frame_count = 0;
+                            } else {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-            drop(stream);
-            Ok((speech, whisper_buf))
-        });
+                drop(stream);
+                Ok((speech, whisper_buf))
+            });
 
         let (samples, _whisper_buf) = handle.await??;
 
@@ -744,7 +764,6 @@ impl VoiceChannel {
         let transcript = String::from_utf8_lossy(&output.stdout).trim().to_string();
         Ok(transcript)
     }
-
 }
 
 /// Strip markdown syntax so the text is suitable for TTS output.
@@ -787,10 +806,7 @@ fn clean_markdown(text: &str) -> String {
     // Collapse excess blank lines
     let text = collapse_blank_lines(&text);
     // Collapse multiple spaces
-    let text: String = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
 
     text.trim().to_string()
 }
@@ -942,11 +958,7 @@ fn remove_list_markers(s: &str) -> String {
 
 fn remove_blockquotes(s: &str) -> String {
     s.lines()
-        .map(|line| {
-            line.trim_start()
-                .strip_prefix("> ")
-                .unwrap_or(line)
-        })
+        .map(|line| line.trim_start().strip_prefix("> ").unwrap_or(line))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1007,7 +1019,9 @@ impl Channel for VoiceChannel {
 
                     let transcript = match self.record_and_transcribe().await {
                         Ok(t) if t.is_empty() => {
-                            tracing::debug!("Voice: empty transcript after wake word, re-listening");
+                            tracing::debug!(
+                                "Voice: empty transcript after wake word, re-listening"
+                            );
                             continue;
                         }
                         Ok(t) => t,
@@ -1031,6 +1045,12 @@ impl Channel for VoiceChannel {
 
                     if tx.send(msg).await.is_err() {
                         break;
+                    }
+                    // Enforce sequential turn-taking: block re-arming wake word detection
+                    // until TTS playback finishes. Prevents speaker echo from queuing a
+                    // spurious utterance while the reply is still in progress.
+                    while self.agent_busy.load(Ordering::Acquire) {
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
                 }
                 return Ok(());
@@ -1084,6 +1104,9 @@ impl Channel for VoiceChannel {
             return Ok(());
         }
 
+        #[cfg(feature = "channel-voice-wakeword")]
+        self.agent_busy.store(true, Ordering::Release);
+
         // macOS system TTS via `say` — near-instant, no model load cost.
         #[cfg(target_os = "macos")]
         if self.use_system_tts {
@@ -1092,14 +1115,17 @@ impl Channel for VoiceChannel {
                 cmd.args(["-v", v.as_str()]);
             }
             cmd.arg(&text);
-            let status = cmd.status().await.context("say TTS failed")?;
+            let say_result = cmd.status().await.context("say TTS failed");
+            #[cfg(feature = "channel-voice-wakeword")]
+            self.agent_busy.store(false, Ordering::Release);
+            let status = say_result?;
             if !status.success() {
                 tracing::warn!("say exited non-zero: {status}");
             }
             return Ok(());
         }
 
-        let status = tokio::process::Command::new("uv")
+        let speak_result = tokio::process::Command::new("uv")
             .args([
                 "run",
                 self.ve_py_path.to_str().context("ve_py_path not UTF-8")?,
@@ -1110,8 +1136,12 @@ impl Channel for VoiceChannel {
             ])
             .status()
             .await
-            .context("ve.py speak failed")?;
+            .context("ve.py speak failed");
 
+        #[cfg(feature = "channel-voice-wakeword")]
+        self.agent_busy.store(false, Ordering::Release);
+
+        let status = speak_result?;
         if !status.success() {
             tracing::warn!("ve.py speak exited with status: {status}");
         }
