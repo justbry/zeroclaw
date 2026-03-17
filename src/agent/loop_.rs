@@ -2185,6 +2185,7 @@ pub async fn run(
                         format!("{context}[{now}] {transcript}")
                     };
                     history.push(ChatMessage::user(&enriched));
+                    let input_chars: usize = history.iter().map(|m| m.content.len()).sum();
                     let t_llm = Instant::now();
                     tracing::debug!("voice turn: sending to LLM");
                     let response = match run_tool_call_loop(
@@ -2216,6 +2217,9 @@ pub async fn run(
                     tracing::debug!(
                         llm_ms = t_llm.elapsed().as_millis(),
                         total_ms = turn_start.elapsed().as_millis(),
+                        input_chars,
+                        est_tokens_in = input_chars / 4,
+                        est_tokens_out = response.len() / 4,
                         "voice turn: LLM response received"
                     );
                     final_output = response.clone();

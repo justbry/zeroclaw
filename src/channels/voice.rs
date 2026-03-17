@@ -33,7 +33,7 @@ struct WakeWordModels {
 
 #[cfg(feature = "channel-voice-wakeword")]
 impl WakeWordModels {
-    fn load(dir: &std::path::Path) -> anyhow::Result<Self> {
+    fn load(dir: &std::path::Path, classifier: &str) -> anyhow::Result<Self> {
         use tract_onnx::prelude::*;
         let mel = tract_onnx::onnx()
             .model_for_path(dir.join("melspectrogram.onnx"))
@@ -50,18 +50,18 @@ impl WakeWordModels {
             .into_runnable()
             .context("embedding_model.onnx runnable conversion failed")?;
         let cls = tract_onnx::onnx()
-            .model_for_path(dir.join("hey_jarvis_v0.1.onnx"))
-            .context("Failed to load hey_jarvis_v0.1.onnx")?
+            .model_for_path(dir.join(classifier))
+            .with_context(|| format!("Failed to load classifier {classifier}"))?
             .into_optimized()
-            .context("hey_jarvis_v0.1.onnx optimization failed")?
+            .with_context(|| format!("{classifier} optimization failed"))?
             .into_runnable()
-            .context("hey_jarvis_v0.1.onnx runnable conversion failed")?;
+            .with_context(|| format!("{classifier} runnable conversion failed"))?;
         Ok(Self { mel, embed, cls })
     }
 }
 
 /// Local voice channel: microphone capture via cpal + webrtc-vad, WAV via hound,
-/// STT and TTS via `uv run ve.py` subprocess. No cloud dependencies.
+/// STT via whisper-rs in-process, TTS via macOS `say`. No cloud dependencies.
 ///
 /// Two operating modes:
 /// - Terminal (`wake_model_path = None`): records immediately after prompt.
@@ -69,9 +69,8 @@ impl WakeWordModels {
 ///
 /// With `channel-voice-whisper` feature: STT uses whisper-rs in-process (model loaded at startup).
 /// With `channel-voice-wakeword` feature: wake word detection via tract-onnx + OWW ONNX models.
-/// With `use_system_tts = true` on macOS: TTS uses `say` subprocess instead of ve.py.
+/// With `use_system_tts = true` on macOS: TTS uses `say` subprocess.
 pub struct VoiceChannel {
-    ve_py_path: PathBuf,
     voice: String,
     vad_silence_ms: u64,
     wake_model_path: Option<PathBuf>,
@@ -92,22 +91,30 @@ pub struct VoiceChannel {
     /// Gain applied to mic audio before OWW mel inference.
     #[cfg(feature = "channel-voice-wakeword")]
     wake_audio_gain: f32,
-    /// Wake word phrase shown in logs and startup message (e.g. "hey jarvis").
+    /// Consecutive frames above threshold required to trigger.
+    #[cfg(feature = "channel-voice-wakeword")]
+    wake_trigger_streak: u32,
+    /// Wake word phrase shown in logs and startup message (e.g. "hey claw").
     #[cfg(feature = "channel-voice-wakeword")]
     wake_word: String,
+    /// Classifier filename within wake_model_path (e.g. "hey_claw.onnx").
+    #[cfg(feature = "channel-voice-wakeword")]
+    wake_classifier: String,
     /// Set to `true` while the agent is speaking (TTS in flight). Prevents
     /// wake word re-arming during TTS playback and suppresses echo-triggered
     /// wakeups inside the OWW classifier loop.
     #[cfg(feature = "channel-voice-wakeword")]
     agent_busy: Arc<std::sync::atomic::AtomicBool>,
+    /// True after the first successful mic amplitude check — suppresses per-turn repetition.
+    #[cfg(feature = "channel-voice-wakeword")]
+    mic_startup_logged: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl VoiceChannel {
     pub fn from_config(cfg: &VoiceConfig) -> Self {
         #[cfg(feature = "channel-voice-whisper")]
         let (whisper_ctx, whisper_state) = Self::load_whisper(cfg);
-        Self {
-            ve_py_path: PathBuf::from(&cfg.ve_py_path),
+        let chan = Self {
             voice: cfg.voice.clone(),
             vad_silence_ms: cfg.vad_silence_ms,
             wake_model_path: cfg.wake_model_path.as_deref().map(PathBuf::from),
@@ -121,8 +128,8 @@ impl VoiceChannel {
             #[cfg(feature = "channel-voice-wakeword")]
             kws_models: cfg.wake_model_path.as_deref().map(|p| {
                 Arc::new(
-                    WakeWordModels::load(std::path::Path::new(p))
-                        .expect("Failed to load OpenWakeWord ONNX models — check wake_model_path"),
+                    WakeWordModels::load(std::path::Path::new(p), &cfg.wake_classifier)
+                        .expect("Failed to load OpenWakeWord ONNX models — check wake_model_path and wake_classifier"),
                 )
             }),
             #[cfg(feature = "channel-voice-wakeword")]
@@ -130,39 +137,114 @@ impl VoiceChannel {
             #[cfg(feature = "channel-voice-wakeword")]
             wake_audio_gain: cfg.wake_audio_gain,
             #[cfg(feature = "channel-voice-wakeword")]
+            wake_trigger_streak: cfg.wake_trigger_streak,
+            #[cfg(feature = "channel-voice-wakeword")]
             wake_word: cfg.wake_word.clone(),
             #[cfg(feature = "channel-voice-wakeword")]
+            wake_classifier: cfg.wake_classifier.clone(),
+            #[cfg(feature = "channel-voice-wakeword")]
             agent_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        }
+            #[cfg(feature = "channel-voice-wakeword")]
+            mic_startup_logged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        tracing::info!(
+            tts = if cfg.use_system_tts { "system-say" } else { "none" },
+            say_voice = ?cfg.say_voice,
+            vad_silence_ms = cfg.vad_silence_ms,
+            wake_word = ?cfg.wake_word,
+            "voice channel config"
+        );
+        chan
     }
 
-    /// Construct without wake word regardless of config — used for `--voice` terminal mode.
-    pub fn from_config_no_wake(cfg: &VoiceConfig) -> Self {
-        #[cfg(feature = "channel-voice-whisper")]
-        let (whisper_ctx, whisper_state) = Self::load_whisper(cfg);
-        Self {
-            ve_py_path: PathBuf::from(&cfg.ve_py_path),
-            voice: cfg.voice.clone(),
-            vad_silence_ms: cfg.vad_silence_ms,
-            wake_model_path: None,
-            use_system_tts: cfg.use_system_tts,
-            say_voice: cfg.say_voice.clone(),
-            msg_counter: Arc::new(AtomicU64::new(0)),
-            #[cfg(feature = "channel-voice-whisper")]
-            whisper_ctx,
-            #[cfg(feature = "channel-voice-whisper")]
-            whisper_state,
-            #[cfg(feature = "channel-voice-wakeword")]
-            kws_models: None,
-            #[cfg(feature = "channel-voice-wakeword")]
-            wake_score_threshold: cfg.wake_score_threshold,
-            #[cfg(feature = "channel-voice-wakeword")]
-            wake_audio_gain: cfg.wake_audio_gain,
-            #[cfg(feature = "channel-voice-wakeword")]
-            wake_word: cfg.wake_word.clone(),
-            #[cfg(feature = "channel-voice-wakeword")]
-            agent_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    #[cfg(feature = "channel-voice-whisper")]
+    const WHISPER_DEFAULT_MODEL_URL: &'static str =
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin";
+    #[cfg(feature = "channel-voice-whisper")]
+    const WHISPER_DEFAULT_MODEL_NAME: &'static str = "ggml-base.en.bin";
+
+    #[cfg(feature = "channel-voice-whisper")]
+    fn ensure_whisper_model(configured_path: Option<&str>) -> anyhow::Result<PathBuf> {
+        use std::io::{Read, Write};
+
+        // Configured path exists - use it immediately, no download.
+        if let Some(p) = configured_path {
+            let path = PathBuf::from(p);
+            if path.exists() {
+                return Ok(path);
+            }
+            // Configured but missing - will download to that path below.
         }
+
+        // Resolve target path.
+        let target = match configured_path {
+            Some(p) => PathBuf::from(p),
+            None => directories::UserDirs::new()
+                .map(|u| u.home_dir().to_path_buf())
+                .context("Could not find home directory")?
+                .join(".zeroclaw/models/whisper")
+                .join(Self::WHISPER_DEFAULT_MODEL_NAME),
+        };
+
+        // Create parent directory.
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create model cache dir: {}", parent.display())
+            })?;
+        }
+
+        // Download with progress logging.
+        tracing::info!(
+            path = %target.display(),
+            "whisper: model not found, downloading {}",
+            Self::WHISPER_DEFAULT_MODEL_NAME
+        );
+        let client = reqwest::blocking::Client::builder()
+            .user_agent(concat!("zeroclaw/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        let mut response = client
+            .get(Self::WHISPER_DEFAULT_MODEL_URL)
+            .send()
+            .context("whisper: model download request failed")?
+            .error_for_status()
+            .context("whisper: model download returned error status")?;
+
+        // Write to temp file in same dir, then atomic rename on completion.
+        let parent = target.parent().unwrap_or(std::path::Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)
+            .context("whisper: failed to create temp file for model download")?;
+        let mut written: u64 = 0;
+        let mut last_logged: u64 = 0;
+        let chunk_log: u64 = 10 * 1024 * 1024; // log every 10 MB
+        let mut buf = vec![0u8; 65536];
+        loop {
+            let n = response
+                .read(&mut buf)
+                .context("whisper: failed to read model download response")?;
+            if n == 0 {
+                break;
+            }
+            tmp.write_all(&buf[..n])
+                .context("whisper: failed to write model file")?;
+            written += n as u64;
+            if written - last_logged >= chunk_log {
+                tracing::info!(
+                    downloaded_mb = written / 1_048_576,
+                    "whisper: downloading model..."
+                );
+                last_logged = written;
+            }
+        }
+
+        tmp.persist(&target)
+            .context("whisper: failed to persist downloaded model")?;
+
+        tracing::info!(
+            path = %target.display(),
+            size_mb = written / 1_048_576,
+            "whisper: model download complete"
+        );
+        Ok(target)
     }
 
     #[cfg(feature = "channel-voice-whisper")]
@@ -172,14 +254,16 @@ impl VoiceChannel {
         Arc<whisper_rs::WhisperContext>,
         Arc<parking_lot::Mutex<whisper_rs::WhisperState>>,
     ) {
+        let model_path = Self::ensure_whisper_model(cfg.whisper_model_path.as_deref())
+            .expect("Failed to obtain whisper model");
         let ctx = Arc::new(
             whisper_rs::WhisperContext::new_with_params(
-                cfg.whisper_model_path
-                    .as_deref()
-                    .expect("whisper_model_path required for channel-voice-whisper build"),
+                model_path
+                    .to_str()
+                    .expect("whisper model path is not valid UTF-8"),
                 whisper_rs::WhisperContextParameters::default(),
             )
-            .expect("Failed to load whisper model — check whisper_model_path"),
+            .expect("Failed to load whisper model"),
         );
         let state = ctx
             .create_state()
@@ -205,9 +289,9 @@ impl VoiceChannel {
         use std::sync::Mutex;
         use tract_onnx::prelude::*;
 
-        tracing::debug!(
+        tracing::trace!(
             wake_word = %self.wake_word,
-            score_threshold = self.wake_score_threshold,
+            score_threshold = format!("{:.3}", self.wake_score_threshold),
             audio_gain = self.wake_audio_gain,
             "kws: listening for wake word"
         );
@@ -220,8 +304,10 @@ impl VoiceChannel {
         const CLS_WINDOW: usize = 16; // classifier context
         let score_threshold = self.wake_score_threshold;
         let audio_gain = self.wake_audio_gain;
+        let trigger_streak = self.wake_trigger_streak;
         let models = Arc::clone(models);
         let agent_busy = Arc::clone(&self.agent_busy);
+        let mic_startup_logged = Arc::clone(&self.mic_startup_logged);
 
         let host = cpal::default_host();
         let device = host
@@ -288,7 +374,7 @@ impl VoiceChannel {
             let direct_16k = capture_rate == KWS_RATE && capture_ch == 1;
             let chunk_native =
                 KWS_CHUNK * capture_rate as usize / KWS_RATE as usize * capture_ch;
-            tracing::debug!(
+            tracing::trace!(
                 direct_16k,
                 capture_rate,
                 capture_ch,
@@ -331,14 +417,39 @@ impl VoiceChannel {
             let mut mel_buf: Vec<Vec<f32>> = Vec::with_capacity(MEL_WINDOW + 8);
             let mut embed_buf: Vec<Vec<f32>> = Vec::with_capacity(CLS_WINDOW + 1);
             let mut frame_idx: u64 = 0;
-            let mut last_score: f32 = -1.0;
             // Consecutive frames above threshold required to trigger — filters single-frame
             // noise spikes while adding only ~32ms latency to real wake word bursts.
             let mut above_threshold_streak: u32 = 0;
-            const TRIGGER_STREAK: u32 = 2;
+            // Noise floor tracking: accumulate scores below 0.01 and log avg every ~10s.
+            // Each frame is 80ms, so 125 frames ≈ 10s.
+            const NOISE_LOG_FRAMES: u64 = 125;
+            let mut noise_sum: f32 = 0.0;
+            let mut noise_count: u64 = 0;
+            let mut stream_paused = false;
 
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(20));
+
+                if agent_busy.load(Ordering::Acquire) {
+                    if !stream_paused {
+                        stream.pause().ok();
+                        buf.lock().unwrap().clear();
+                        above_threshold_streak = 0;
+                        mel_buf.clear();
+                        embed_buf.clear();
+                        frame_idx = 0;
+                        noise_sum = 0.0;
+                        noise_count = 0;
+                        stream_paused = true;
+                        tracing::debug!("kws: stream paused (TTS active)");
+                    }
+                    continue;
+                }
+                if stream_paused {
+                    stream.play().ok();
+                    stream_paused = false;
+                    tracing::debug!("kws: stream resumed");
+                }
 
                 let chunk: Vec<i16> = {
                     let mut b = buf.lock().unwrap();
@@ -399,8 +510,9 @@ impl VoiceChannel {
                         .collect()
                 };
 
-                // One-shot: confirm audio amplitude scale on first chunk.
-                if frame_idx == 0 {
+                // One-shot startup diagnostics: confirm audio amplitude scale on first chunk.
+                if frame_idx == 0 && !mic_startup_logged.load(Ordering::Acquire) {
+                    mic_startup_logged.store(true, Ordering::Release);
                     let peak = kws_samples.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
                     let clipped = kws_samples.iter().filter(|&&v| v.abs() >= 32700.0).count();
                     let clip_pct = clipped as f32 / kws_samples.len() as f32 * 100.0;
@@ -411,7 +523,7 @@ impl VoiceChannel {
                             "kws: first chunk already clipping — gain is too high, lower wake_audio_gain in config"
                         );
                     } else {
-                        tracing::debug!(peak, clip_pct, "kws: first chunk peak amplitude (post-gain; expect ~1000–20000 for speech)");
+                        tracing::debug!(peak, clip_pct, "kws: mic ok");
                     }
                 }
                 frame_idx += 1;
@@ -428,13 +540,6 @@ impl VoiceChannel {
                 let mel_view = mel_out[0]
                     .to_array_view::<f32>()
                     .context("kws: mel output not f32")?;
-                if frame_idx == 1 {
-                    let mel_vals: Vec<f32> = mel_view.iter().copied().collect();
-                    let mel_min = mel_vals.iter().cloned().fold(f32::INFINITY, f32::min);
-                    let mel_max = mel_vals.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                    let mel_mean = mel_vals.iter().sum::<f32>() / mel_vals.len() as f32;
-                    tracing::debug!(mel_min, mel_max, mel_mean, "kws: first mel frame stats");
-                }
                 // OWW v0.5.1 melspectrogram.onnx outputs [1, 1, n_frames, 32].
                 // Also handle [1, n_frames, 32] and [n_frames, 32] defensively.
                 let shape = mel_view.shape();
@@ -511,18 +616,21 @@ impl VoiceChannel {
                         .to_array_view::<f32>()
                         .context("kws: cls output not f32")?;
                     let score = cls_view.iter().copied().next().unwrap_or(0.0);
-                    if (score - last_score).abs() > 1e-4 || score > 0.01 {
-                        tracing::debug!(score, "kws score");
-                        last_score = score;
+                    if score > 0.01 {
+                        tracing::debug!(score = format!("{:.3}", score), "kws score");
+                    } else {
+                        noise_sum += score;
+                        noise_count += 1;
+                        if noise_count >= NOISE_LOG_FRAMES {
+                            let avg = noise_sum / noise_count as f32;
+                            tracing::trace!(noise_avg = avg, threshold = score_threshold, "kws: noise floor");
+                            noise_sum = 0.0;
+                            noise_count = 0;
+                        }
                     }
                     if score > score_threshold {
                         above_threshold_streak += 1;
-                        if above_threshold_streak >= TRIGGER_STREAK {
-                            // Don't trigger while agent is still speaking — discard echo.
-                            if agent_busy.load(Ordering::Acquire) {
-                                above_threshold_streak = 0;
-                                continue;
-                            }
+                        if above_threshold_streak >= trigger_streak {
                             return Ok(());
                         }
                     } else {
@@ -536,7 +644,7 @@ impl VoiceChannel {
     }
 
     /// Record one utterance from the microphone: open stream, collect VAD-gated frames,
-    /// write to a temp WAV, then transcribe via ve.py.
+    /// write to a temp WAV, then transcribe via whisper-rs.
     ///
     /// Records at the device's native sample rate to avoid unsupported-config errors
     /// (macOS typically runs at 44100 or 48000 Hz, not 16 kHz). VAD runs on a
@@ -545,6 +653,9 @@ impl VoiceChannel {
     async fn record_and_transcribe(&self) -> anyhow::Result<String> {
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         use std::sync::Mutex;
+        use std::time::Instant;
+
+        let fn_start = Instant::now();
 
         const VAD_RATE: u32 = 16_000;
         const FRAME_MS: usize = 20; // webrtc-vad requires 10/20/30 ms frames
@@ -581,6 +692,7 @@ impl VoiceChannel {
         // The whisper buffer is only populated when channel-voice-whisper is enabled.
         let handle =
             tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<i16>, Vec<i16>)> {
+                let t0 = Instant::now();
                 let mut vad = webrtc_vad::Vad::new_with_rate_and_mode(
                     webrtc_vad::SampleRate::Rate16kHz,
                     webrtc_vad::VadMode::VeryAggressive,
@@ -606,6 +718,10 @@ impl VoiceChannel {
                     None,
                 )?;
                 stream.play()?;
+                tracing::debug!(
+                    stream_open_ms = t0.elapsed().as_millis(),
+                    "vad: stream ready"
+                );
 
                 // speech stores native-rate multi-channel samples (written verbatim to WAV).
                 let mut speech: Vec<i16> = Vec::new();
@@ -618,6 +734,8 @@ impl VoiceChannel {
                 let mut speech_started = false;
                 let mut speech_frame_count: u64 = 0; // frames classified as speech
                 let mut frame_count: u64 = 0;
+                // Overwritten on the first speech frame detected by VAD.
+                let mut utterance_start = Instant::now();
                 // Minimum sustained speech frames before we accept the utterance.
                 // 10 frames = 200 ms — filters out noise spikes that whisper transcribes as "".
                 const MIN_SPEECH_FRAMES: u64 = 10;
@@ -658,6 +776,13 @@ impl VoiceChannel {
                         tracing::debug!(frame = frame_count, is_speech, peak, "vad frame");
                     }
                     if is_speech {
+                        if !speech_started {
+                            tracing::debug!(
+                                wait_for_speech_ms = t0.elapsed().as_millis(),
+                                "vad: first speech frame"
+                            );
+                            utterance_start = Instant::now();
+                        }
                         speech_started = true;
                         silence_count = 0;
                         speech_frame_count += 1;
@@ -681,6 +806,12 @@ impl VoiceChannel {
                                 speech_started = false;
                                 speech_frame_count = 0;
                             } else {
+                                tracing::debug!(
+                                    speech_ms = utterance_start.elapsed().as_millis(),
+                                    silence_tail_ms = silence_count * FRAME_MS as u64,
+                                    total_record_ms = t0.elapsed().as_millis(),
+                                    "vad: utterance complete"
+                                );
                                 break;
                             }
                         }
@@ -691,6 +822,10 @@ impl VoiceChannel {
             });
 
         let (samples, _whisper_buf) = handle.await??;
+        tracing::debug!(
+            record_total_ms = fn_start.elapsed().as_millis(),
+            "vad: recording complete"
+        );
 
         if samples.is_empty() {
             anyhow::bail!("No speech detected");
@@ -725,6 +860,9 @@ impl VoiceChannel {
             let mut params =
                 whisper_rs::FullParams::new(whisper_rs::SamplingStrategy::Greedy { best_of: 1 });
             params.set_language(Some("en"));
+            let audio_duration_ms = whisper_buf.len() as u64 * 1000 / VAD_RATE as u64;
+            tracing::debug!(audio_duration_ms, "whisper: starting inference");
+            let t_whisper = Instant::now();
             let mut state = self.whisper_state.lock();
             state
                 .full(params, &audio_f32)
@@ -739,35 +877,20 @@ impl VoiceChannel {
                     }
                 }
             }
-            tracing::debug!("whisper transcript ready");
+            tracing::debug!(
+                whisper_ms = t_whisper.elapsed().as_millis(),
+                total_ms = fn_start.elapsed().as_millis(),
+                "whisper transcript ready"
+            );
             return Ok(transcript.trim().to_string());
         }
 
-        // Run ve.py listen --audio <wav_path>.
-        let output = tokio::process::Command::new("uv")
-            .args([
-                "run",
-                self.ve_py_path.to_str().context("ve_py_path not UTF-8")?,
-                "listen",
-                "--audio",
-                wav_path.to_str().context("wav_path not UTF-8")?,
-            ])
-            .output()
-            .await
-            .context("ve.py listen failed")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("ve.py listen exited non-zero: {stderr}");
-        }
-
-        let transcript = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Ok(transcript)
+        anyhow::bail!("no STT backend available (build with channel-voice-whisper)")
     }
 }
 
 /// Strip markdown syntax so the text is suitable for TTS output.
-/// Mirrors the logic in ve.py's `clean_markdown()`.
+/// Strips markdown syntax so the text is suitable for TTS output.
 fn clean_markdown(text: &str) -> String {
     // YAML frontmatter
     let text = if let Some(stripped) = text.strip_prefix("---\n") {
@@ -998,6 +1121,14 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Returns true for Whisper transcripts that represent silence or noise rather than speech.
+fn is_whisper_noise(t: &str) -> bool {
+    // Whisper emits these special tokens when there is no real speech.
+    matches!(t.trim(), "[BLANK_AUDIO]" | "[NOISE]" | "(NOISE)" | "(BLANK_AUDIO)")
+        || t.trim().starts_with("[MUSIC")
+        || t.trim().starts_with("(MUSIC")
+}
+
 #[async_trait]
 impl Channel for VoiceChannel {
     fn name(&self) -> &str {
@@ -1018,9 +1149,10 @@ impl Channel for VoiceChannel {
                     self.listen_for_wake_word(models).await?;
 
                     let transcript = match self.record_and_transcribe().await {
-                        Ok(t) if t.is_empty() => {
+                        Ok(t) if t.is_empty() || is_whisper_noise(&t) => {
                             tracing::debug!(
-                                "Voice: empty transcript after wake word, re-listening"
+                                transcript = %t,
+                                "Voice: blank/noise transcript after wake word, re-listening"
                             );
                             continue;
                         }
@@ -1097,7 +1229,7 @@ impl Channel for VoiceChannel {
         Ok(())
     }
 
-    /// Speak the agent response via macOS `say` (if `use_system_tts`) or `uv run ve.py speak`.
+    /// Speak the agent response via macOS `say` (requires `use_system_tts = true`).
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
         let text = clean_markdown(&message.content);
         if text.is_empty() {
@@ -1115,45 +1247,27 @@ impl Channel for VoiceChannel {
                 cmd.args(["-v", v.as_str()]);
             }
             cmd.arg(&text);
+            let tts_start = std::time::Instant::now();
             let say_result = cmd.status().await.context("say TTS failed");
+            let tts_secs = format!("{:.1}", tts_start.elapsed().as_secs_f64());
             #[cfg(feature = "channel-voice-wakeword")]
             self.agent_busy.store(false, Ordering::Release);
             let status = say_result?;
             if !status.success() {
                 tracing::warn!("say exited non-zero: {status}");
             }
+            tracing::debug!(tts_secs, "tts: say complete");
             return Ok(());
         }
-
-        let speak_result = tokio::process::Command::new("uv")
-            .args([
-                "run",
-                self.ve_py_path.to_str().context("ve_py_path not UTF-8")?,
-                "speak",
-                &text,
-                "-v",
-                &self.voice,
-            ])
-            .status()
-            .await
-            .context("ve.py speak failed");
 
         #[cfg(feature = "channel-voice-wakeword")]
         self.agent_busy.store(false, Ordering::Release);
 
-        let status = speak_result?;
-        if !status.success() {
-            tracing::warn!("ve.py speak exited with status: {status}");
-        }
+        tracing::warn!("TTS skipped: use_system_tts is false but ve.py backend is removed; set use_system_tts = true");
         Ok(())
     }
 
     async fn health_check(&self) -> bool {
-        // ve.py is only required when not using in-process whisper + system TTS.
-        #[cfg(feature = "channel-voice-whisper")]
-        if self.use_system_tts || self.ve_py_path.as_os_str().is_empty() {
-            return true;
-        }
-        self.ve_py_path.exists()
+        true
     }
 }

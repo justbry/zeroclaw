@@ -517,7 +517,7 @@ allowed_contacts = ["*"]
 
 ### 4.18 Voice (channel-voice)
 
-Local voice channel — microphone capture, VAD gating, local STT and TTS via `ve.py` subprocess. No cloud API dependency.
+Local voice channel — microphone capture, VAD gating, whisper-rs STT, macOS `say` TTS. No cloud API dependency.
 
 > **Build requirement:** this channel is opt-in. Build with `--features channel-voice`.
 
@@ -529,18 +529,24 @@ Minimal config for terminal voice mode (`zeroclaw agent --voice`):
 
 ```toml
 [channels_config.voice]
-ve_py_path = "/path/to/zeroclaw/scripts/ve.py"
+use_system_tts = true
 ```
 
 Full config:
 
 ```toml
 [channels_config.voice]
-ve_py_path     = "/path/to/zeroclaw/scripts/ve.py"
+use_system_tts = true
 wake_word      = "hey claw"
 voice          = "am_adam"
 vad_silence_ms = 800
 ```
+
+**`whisper_model_path` (optional):** path to a GGML Whisper model file. If omitted or if the path
+does not exist, `ggml-base.en.bin` (~142 MB) is automatically downloaded to
+`~/.zeroclaw/models/whisper/` on first start. Set this field to use a different model or a custom
+path. Download progress is logged every 10 MB; an interrupted download leaves only a temp file and
+will retry on next start.
 
 See [Voice Channel reference](./voice-channel.md) for full setup, available voices, and known limitations.
 

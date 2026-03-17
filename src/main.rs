@@ -226,7 +226,7 @@ Examples:
         #[arg(long)]
         memory_backend: Option<String>,
 
-        /// Enable local voice I/O (no wake word; STT + TTS via ve.py).
+        /// Enable local voice I/O (no wake word; whisper-rs STT + macOS say TTS).
         /// Requires [channels.voice] in config and --features channel-voice build.
         #[cfg(feature = "channel-voice")]
         #[arg(long)]
@@ -951,6 +951,10 @@ async fn main() -> Result<()> {
             }
             if let Some(ref backend) = memory_backend {
                 config.memory.backend = backend.clone();
+            }
+            #[cfg(all(feature = "channel-voice", not(target_os = "macos")))]
+            if voice {
+                anyhow::bail!("--voice requires macOS (TTS via `say` is macOS-only)");
             }
             Box::pin(agent::run(
                 config,

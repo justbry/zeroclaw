@@ -3334,7 +3334,7 @@ pub struct ChannelsConfig {
     pub nostr: Option<NostrConfig>,
     /// ClawdTalk voice channel configuration.
     pub clawdtalk: Option<crate::channels::clawdtalk::ClawdTalkConfig>,
-    /// Local voice channel (wake word + local STT/TTS via ve.py).
+    /// Local voice channel (whisper-rs STT, macOS say TTS).
     #[cfg(feature = "channel-voice")]
     pub voice: Option<VoiceConfig>,
     /// Base timeout in seconds for processing a single channel message (LLM + tools).
@@ -3844,29 +3844,30 @@ impl ChannelConfig for WebhookConfig {
     }
 }
 
-/// Local voice channel configuration (ve.py subprocess, local STT/TTS).
+/// Local voice channel configuration (whisper-rs STT, macOS say TTS).
 #[cfg(feature = "channel-voice")]
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct VoiceConfig {
-    /// Path to ve.py script (run via `uv run ve.py`). Optional when using
-    /// channel-voice-whisper (in-process STT) and use_system_tts = true.
-    #[serde(default)]
-    pub ve_py_path: String,
     /// Wake word phrase (daemon mode only, e.g. "hey claw").
     #[serde(default = "default_voice_wake_word")]
     pub wake_word: String,
     /// Directory containing OpenWakeWord ONNX model files (melspectrogram.onnx,
-    /// embedding_model.onnx, and a classifier .onnx such as hey_jarvis_v0.1.onnx).
+    /// embedding_model.onnx, and a classifier .onnx such as hey_claw.onnx).
     /// Any non-None value enables daemon mode. Requires channel-voice-wakeword feature.
-    #[serde(default)]
+    #[serde(default = "default_wake_model_path")]
     pub wake_model_path: Option<String>,
+    /// Filename of the OWW classifier model within wake_model_path (e.g. "hey_claw.onnx").
+    /// Requires channel-voice-wakeword feature.
+    #[cfg(feature = "channel-voice-wakeword")]
+    #[serde(default = "default_wake_classifier")]
+    pub wake_classifier: String,
     /// Kokoro voice ID for TTS (e.g. "am_adam", "af").
     #[serde(default = "default_voice_id")]
     pub voice: String,
     /// Milliseconds of silence that ends an utterance.
     #[serde(default = "default_vad_silence_ms")]
     pub vad_silence_ms: u64,
-    /// Use macOS `say` for TTS instead of ve.py. macOS only.
+    /// Use macOS `say` for TTS. macOS only.
     #[serde(default)]
     pub use_system_tts: bool,
     /// macOS voice name for `say -v`. Omit for system default. List with: `say -v '?'`
@@ -3889,6 +3890,22 @@ pub struct VoiceConfig {
     #[cfg(feature = "channel-voice-wakeword")]
     #[serde(default = "default_wake_audio_gain")]
     pub wake_audio_gain: f32,
+    /// Consecutive frames above threshold required to trigger wake word. Default 1.
+    /// Each frame is ~80ms. Higher values reduce false positives but add latency.
+    /// Requires channel-voice-wakeword feature.
+    #[cfg(feature = "channel-voice-wakeword")]
+    #[serde(default = "default_wake_trigger_streak")]
+    pub wake_trigger_streak: u32,
+}
+
+#[cfg(feature = "channel-voice")]
+fn default_wake_model_path() -> Option<String> {
+    Some("/Users/rmac/.zeroclaw/openwakeword".into())
+}
+
+#[cfg(feature = "channel-voice-wakeword")]
+fn default_wake_classifier() -> String {
+    "hey_claw.onnx".into()
 }
 
 #[cfg(feature = "channel-voice")]
@@ -3916,13 +3933,18 @@ fn default_wake_audio_gain() -> f32 {
     5.0
 }
 
+#[cfg(feature = "channel-voice-wakeword")]
+fn default_wake_trigger_streak() -> u32 {
+    1
+}
+
 #[cfg(feature = "channel-voice")]
 impl ChannelConfig for VoiceConfig {
     fn name() -> &'static str {
         "Voice"
     }
     fn desc() -> &'static str {
-        "Local voice channel via ve.py"
+        "Local voice channel (whisper-rs STT + macOS say TTS)"
     }
 }
 

@@ -176,10 +176,19 @@ tempfile = "3.14"
 # Terminal QR rendering for WhatsApp Web pairing flow.
 qrcode = { version = "0.14", optional = true }
 
-# Voice channel (local STT/TTS via ve.py subprocess) — optional, enable with --features channel-voice
+# Voice channel (local STT/TTS) — optional, enable with --features channel-voice
 cpal       = { version = "0.15", optional = true }
 webrtc-vad = { version = "0.4",  optional = true }
 hound      = { version = "3.5",  optional = true }
+# In-process whisper.cpp STT — optional, enable with --features channel-voice-whisper
+# metal feature enables GPU on Apple Silicon via whisper.cpp/ggml.
+whisper-rs = { version = "0.15", optional = true, features = ["metal"] }
+# OpenWakeWord inference engine (pure Rust, no ONNX Runtime binary required).
+# Used by channel-voice-wakeword for low-CPU wake word detection in daemon mode.
+tract-onnx = { version = "0.22", optional = true }
+# Polyphase sinc resampler — used by channel-voice-wakeword to downsample 48 kHz
+# to 16 kHz when CoreAudio locks the device above OWW's native rate.
+rubato = { version = "0.16", optional = true }
 
 # WhatsApp Web client (wa-rs) — optional, enable with --features whatsapp-web
 # Uses wa-rs for Bot and Client, wa-rs-core for storage traits, custom rusqlite backend avoids Diesel conflict.
@@ -224,10 +233,17 @@ probe = ["dep:probe-rs"]
 rag-pdf = ["dep:pdf-extract"]
 # whatsapp-web = Native WhatsApp Web client with custom rusqlite storage backend
 whatsapp-web = ["dep:wa-rs", "dep:wa-rs-core", "dep:wa-rs-binary", "dep:wa-rs-proto", "dep:wa-rs-ureq-http", "dep:wa-rs-tokio-transport", "dep:serde-big-array", "dep:prost", "dep:qrcode"]
-# channel-voice = Local voice I/O via ve.py subprocess (cpal mic capture, webrtc-vad, hound WAV)
+# channel-voice = Local voice I/O (cpal mic capture, webrtc-vad, hound WAV)
 # Wake word (rustpotter) is NOT included: it requires candle-core which conflicts with existing rand versions.
 # Add rustpotter support in a follow-up once the rand dependency tree is resolved.
 channel-voice = ["dep:cpal", "dep:webrtc-vad", "dep:hound"]
+# channel-voice-whisper = whisper.cpp STT in-process.
+# Implies channel-voice. Use metal feature for Apple Silicon GPU acceleration.
+channel-voice-whisper = ["channel-voice", "dep:whisper-rs"]
+# channel-voice-wakeword = OpenWakeWord wake word detection for daemon mode.
+# Uses tract-onnx (pure-Rust ONNX inference) with pre-trained OWW ONNX models.
+# Implies channel-voice-whisper (STT after wake word uses whisper-rs).
+channel-voice-wakeword = ["channel-voice-whisper", "dep:tract-onnx", "dep:rubato"]
 
 [profile.release]
 opt-level = "z"      # Optimize for size
@@ -239,8 +255,9 @@ panic = "abort"      # Reduce binary size
 
 [profile.release-fast]
 inherits = "release"
+lto = false          # Skip LTO for faster local test builds
 codegen-units = 8    # Parallel codegen for faster builds on powerful machines (16GB+ RAM recommended)
-                     # Use: cargo build --profile release-fast
+                     # Use: cargo install --path . --profile release-fast
 
 [profile.dist]
 inherits = "release"
