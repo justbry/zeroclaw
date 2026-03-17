@@ -126,7 +126,7 @@ max_subprocesses = 10
 # Audit logging
 [security.audit]
 enabled = true
-log_path = "~/.config/zeroclaw/audit.log"
+log_path = "~/.zeroclaw/audit.log"
 sign_events = true
 max_size_mb = 100
 

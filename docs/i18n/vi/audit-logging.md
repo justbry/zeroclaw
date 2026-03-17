@@ -116,13 +116,13 @@ impl AuditLogger {
 ```toml
 [security.audit]
 enabled = true
-log_path = "~/.config/zeroclaw/audit.log"
+log_path = "~/.zeroclaw/audit.log"
 max_size_mb = 100
 rotate = "daily"  # daily | weekly | size
 
 # Chống giả mạo
 sign_events = true
-signing_key_path = "~/.config/zeroclaw/audit.key"
+signing_key_path = "~/.zeroclaw/audit.key"
 
 # Những gì cần log
 log_commands = true

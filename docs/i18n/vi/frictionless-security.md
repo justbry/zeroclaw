@@ -131,7 +131,7 @@ $ zeroclaw agent -m "hello"
 [INFO] Detecting security features...
 [INFO] ✓ Landlock sandbox enabled (kernel 6.2+)
 [INFO] ✓ Memory monitoring active (512MB limit)
-[INFO] ✓ Audit logging enabled (~/.config/zeroclaw/audit.log)
+[INFO] ✓ Audit logging enabled (~/.zeroclaw/audit.log)
 
 # Các lần sau: yên lặng
 $ zeroclaw agent -m "hello"
@@ -141,7 +141,7 @@ $ zeroclaw agent -m "hello"
 ### 4. File config: tất cả giá trị mặc định được ẩn
 
 ```toml
-# ~/.config/zeroclaw/config.toml
+# ~/.zeroclaw/config.toml
 
 # Các section này KHÔNG được ghi trừ khi người dùng tùy chỉnh
 # [security.sandbox]
@@ -172,7 +172,7 @@ $ zeroclaw security --status
 Security Status:
   ✓ Sandbox: Landlock (Linux kernel 6.2)
   ✓ Memory monitoring: 512MB limit
-  ✓ Audit logging: ~/.config/zeroclaw/audit.log
+  ✓ Audit logging: ~/.zeroclaw/audit.log
   → 47 events logged today
 
 # Tắt sandbox tường minh (ghi vào config)

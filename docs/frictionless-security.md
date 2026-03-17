@@ -130,7 +130,7 @@ $ zeroclaw agent -m "hello"
 [INFO] Detecting security features...
 [INFO] ✓ Landlock sandbox enabled (kernel 6.2+)
 [INFO] ✓ Memory monitoring active (512MB limit)
-[INFO] ✓ Audit logging enabled (~/.config/zeroclaw/audit.log)
+[INFO] ✓ Audit logging enabled (~/.zeroclaw/audit.log)
 
 # Subsequent runs: quiet
 $ zeroclaw agent -m "hello"
@@ -140,7 +140,7 @@ $ zeroclaw agent -m "hello"
 ### 4. Config File: All Defaults Hidden
 
 ```toml
-# ~/.config/zeroclaw/config.toml
+# ~/.zeroclaw/config.toml
 
 # These sections are NOT written unless user customizes
 # [security.sandbox]
@@ -171,7 +171,7 @@ $ zeroclaw security --status
 Security Status:
   ✓ Sandbox: Landlock (Linux kernel 6.2)
   ✓ Memory monitoring: 512MB limit
-  ✓ Audit logging: ~/.config/zeroclaw/audit.log
+  ✓ Audit logging: ~/.zeroclaw/audit.log
   → 47 events logged today
 
 # Disable sandbox explicitly (writes to config)
